@@ -2,7 +2,7 @@ name: daily-push
 
 on:
   schedule:
-    - cron: "0 22 * * *"
+  - cron: "47 19 * * *"
   workflow_dispatch:
 
 permissions:
