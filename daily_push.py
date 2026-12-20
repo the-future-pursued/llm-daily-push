@@ -1,55 +1,35 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""每天把当天的所有计划推到微信（Server酱）。
+"""每天把合并后的《期末复习 × AI学习》当天计划推到微信（Server酱）。
 
-按日期合并四条轨：
-  · LLM 主计划    tasks.json         84 天，按"第几天"索引（起始 START_DATE）
-  · LLM 补短板轨  supplement_28.json 28 天，同上
-  · 数学竞赛冲刺  math.json          按日期索引（10/24–11/14）
-  · 英语六级      cet6.json          按日期索引（10/24–12/12）
+数据源只有同目录的 tasks.json：
+  · 2026-12-20 至 2027-01-13：五门课期末复习任务 + AI学习线轻任务/让位说明
+  · 2027-01-14 至 2027-06-20：AI学习计划每日任务（P0收尾 → P1 → P2 → P3 → P4）
 
 用法：
-    python daily_push.py                 # 推送"今天"的任务
-    python daily_push.py --dry-run       # 只看内容，不发
-    python daily_push.py --date 2026-11-05
-    python daily_push.py --day 12        # 只按 LLM 第几天算（调试用）
+    python daily_push.py                  # 推送北京时间“今天”的计划
+    python daily_push.py --dry-run        # 只打印标题和正文，不发送
+    python daily_push.py --date 2026-12-21 --dry-run
 """
 
 import argparse
 import json
 import os
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-# ---------------- 改这里就够了 ----------------
-START_DATE = date(2026, 10, 23)   # LLM 第 1 天
-GOAL_DATE = date(2027, 9, 1)      # 保研目标日
-TOTAL_DAYS = 84                   # LLM 主计划天数
-SUPPLEMENT_DEFAULT_HOURS = 0.75   # 补短板轨没有时长字段，按 45 分钟估算
-# ---------------------------------------------
-
 HERE = Path(__file__).resolve().parent
-TASKS_FILE = HERE / "tasks.json"
-SUPPLEMENT_FILE = HERE / "supplement_28.json"
-CET6_FILE = HERE / "cet6.json"
-MATH_FILE = HERE / "math.json"
+PLAN_FILE = HERE / "tasks.json"
 API_TMPL = "https://sctapi.ftqq.com/{key}.send"
-
-WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
-CIRCLED = "①②③④⑤⑥"
-CUT_RULE = (
-    "**时间不够的砍法**：按硬截止排——数学（11/14 考）→ 六级（12/12 考）→ "
-    "LLM 主计划；补短板轨只做「要交出来」那一项。"
-)
 
 
 def beijing_today() -> date:
     try:
         from zoneinfo import ZoneInfo
-
         return datetime.now(ZoneInfo("Asia/Shanghai")).date()
     except Exception:
         return datetime.now(timezone(timedelta(hours=8))).date()
@@ -68,111 +48,93 @@ def read_key() -> str:
     return ""
 
 
-def load_list(path: Path):
-    """按 day 整除索引的列表（tasks.json / supplement_28.json）。"""
-    if not path.exists():
-        return {}
-    with path.open(encoding="utf-8") as f:
-        return {int(r["day"]): r for r in json.load(f)}
+def load_plan() -> dict:
+    data = json.loads(PLAN_FILE.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("days"), list):
+        raise ValueError("tasks.json 格式错误：需要 days 数组")
+    return data
 
 
-def load_bydate(path: Path):
-    """按日期索引（math.json / cet6.json）。"""
-    if not path.exists():
-        return {}
-    with path.open(encoding="utf-8") as f:
-        return json.load(f)
+def clip(text: str, limit: int) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def hours_of(text: str) -> float:
-    """把 '1.5h' / '2h' / '141 分钟' / '10′' 换成小时数。"""
-    if not text:
-        return 0.0
-    t = text.replace("小时", "h").strip()
-    num = "".join(ch for ch in t if ch.isdigit() or ch == ".")
-    try:
-        v = float(num)
-    except ValueError:
-        return 0.0
-    if "分" in t or "′" in t or "'" in t:
-        return v / 60
-    return v
+def push_title(day: dict) -> str:
+    base = f"{day['month']}/{day['day']} {day['weekday']}"
+    tasks = day["tasks"]
+    exams = [t for t in tasks if t["kind"] in ("exam", "quiz")]
+    review = [t for t in tasks if t["kind"] not in ("ai", "exam", "quiz")]
+    ai_active = [t for t in tasks if t["kind"] == "ai" and t.get("ai_kind") == "active"]
+    ai_rest = [t for t in tasks if t["kind"] == "ai" and t.get("ai_kind") == "rest"]
+    bits = []
+    if exams:
+        bits.append(exams[0]["title"])
+    elif review:
+        bits.append("期末复习")
+    if ai_active:
+        bits.append("AI学习")
+    elif ai_rest and not review:
+        bits.append("春节休息")
+    if not bits:
+        bits.append("今日计划")
+    return clip(base + " · " + " + ".join(bits), 32)
 
 
-def build(today: date, llm: dict, sup: dict, cet: dict, mathp: dict):
-    dkey = today.isoformat()
-    day = (today - START_DATE).days + 1
-    left_goal = (GOAL_DATE - today).days
+def build_message(plan: dict, day: dict) -> tuple[str, str]:
+    title = push_title(day)
+    lines = [f"**{day['month']}月{day['day']}日 {day['weekday']}｜{day['title']}**", ""]
+    tasks = day["tasks"]
+    exams = [t for t in tasks if t["kind"] in ("exam", "quiz")]
+    if exams:
+        lines.append("### ⏰ 考试 / 小测提醒")
+        for t in exams:
+            lines.append(f"- **{t['time']}｜{t['title']}**")
+            if t.get("detail"):
+                lines.append(f"  {t['detail']}")
+        lines.append("")
 
-    blocks, title_bits, total_h = [], [], 0.0
+    review = [t for t in tasks if t["kind"] not in ("ai", "exam", "quiz")]
+    if review:
+        lines.append("### 📚 期末复习线")
+        for t in review:
+            tag = t["subject"]
+            display_title = t["title"]
+            if display_title.startswith(tag + "｜"):
+                display_title = display_title[len(tag) + 1 :]
+            prefix = f"- **{t['time']}｜{tag}** {display_title}"
+            if t["kind"] == "class":
+                lines.append(prefix)
+            elif t["kind"] == "rest":
+                lines.append(f"- *{t['time']}｜休整* {display_title}" + (f"：{t['detail']}" if t.get("detail") else ""))
+            else:
+                lines.append(prefix)
+                if t.get("detail"):
+                    lines.append(f"  {t['detail']}")
+        lines.append("")
 
-    # ① LLM 主计划
-    if 1 <= day <= TOTAL_DAYS and llm.get(day):
-        t = llm[day]
-        total_h += hours_of(t["time"])
-        title_bits.append(f"LLM D{day}")
-        blocks.append(
-            f"**LLM 主计划 D{day}/84 · {t['time']}**\n"
-            f"做：{t['task']}\n"
-            f"交：{t['output']}"
-        )
+    ai_rows = [t for t in tasks if t["kind"] == "ai"]
+    for t in ai_rows:
+        lines.append("### 🤖 AI学习线")
+        if t.get("ai_kind") == "paused":
+            lines.append(f"- **今日让位/暂停：** {t['title']}")
+            if t.get("detail"):
+                lines.append(f"  {t['detail']}")
+        elif t.get("ai_kind") == "rest":
+            lines.append(f"- **休息日：** {t['title']}，不排学习任务。")
+            if t.get("detail"):
+                lines.append(f"  {t['detail']}")
+        else:
+            lines.append(f"- **今日任务：** {t['title']}")
+            if t.get("detail"):
+                lines.append(f"  {t['detail']}")
+        lines.append("")
 
-    # ② 补短板轨
-    s = sup.get(day) if 1 <= day <= TOTAL_DAYS else None
-    if s:
-        total_h += SUPPLEMENT_DEFAULT_HOURS
-        blocks.append(
-            f"**LLM 补短板 D{day} · 30—60 分钟**\n"
-            f"做：{s['task']}\n"
-            f"交：{s['output']}"
-        )
-
-    # ③ 数学冲刺
-    m = mathp.get(dkey)
-    if m:
-        total_h += hours_of(m.get("video", ""))
-        title_bits.append(f"数学 {m['dnum']}")
-        head = f"**数学冲刺 {m['dnum']}"
-        if m.get("video"):
-            head += f" · 视频 {m['video']}"
-        head += "**"
-        body = [head, f"做：{m['title']}"]
-        if m.get("goal"):
-            body.append(f"要点：{m['goal']}")
-        if m.get("methods"):
-            body.append("解法：" + "｜".join(f"{x['name']}（{x['q']}）" for x in m["methods"]))
-        blocks.append("\n".join(body))
-
-    # ④ 六级
-    c = cet.get(dkey)
-    if c:
-        total_h += hours_of(c.get("time", ""))
-        title_bits.append("六级")
-        body = [f"**六级 · {c.get('time') or '—'}**"]
-        body += [f"· {x}" for x in c.get("tasks", [])]
-        blocks.append("\n".join(body))
-
-    if not blocks:
-        return (
-            f"{today.month}月{today.day}日 · 无计划",
-            f"这一天四条轨都没有排任务（LLM 第 {day} 天，数学/六级已结束或未开始）。\n"
-            f"距保研 {left_goal} 天。",
-        )
-
-    title = f"{today.month}/{today.day} {WEEKDAYS[today.weekday()]} · " + " + ".join(title_bits)
-    if len(title) > 34:
-        title = f"{today.month}/{today.day} {WEEKDAYS[today.weekday()]} · 今日 {len(blocks)} 块"
-
-    parts = [f"**{today.month}月{today.day}日 {WEEKDAYS[today.weekday()]} · 共 {len(blocks)} 块**", ""]
-    for i, b in enumerate(blocks):
-        parts.append(f"{CIRCLED[i]} {b}")
-        parts.append("")
-    parts.append(f"**今日合计约 {total_h:.1f} 小时**（数学只算视频，做题另计）")
-    parts.append("")
-    parts.append(CUT_RULE)
-    parts.append("")
-    parts.append(f"LLM 第 {day}/84 天 · 距保研 {left_goal} 天")
-    return title, "\n".join(parts)
+    day_no = day["day_number"]
+    total = plan["total_days"]
+    lines.append("---")
+    lines.append(f"计划第 **{day_no}/{total}** 天 · 完成后在打卡表日期旁打一个勾。")
+    return title, "\n".join(lines).strip()
 
 
 def send(key: str, title: str, desp: str) -> None:
@@ -183,62 +145,68 @@ def send(key: str, title: str, desp: str) -> None:
         headers={"Content-Type": "application/x-www-form-urlencoded"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with urllib.request.urlopen(req, timeout=25) as resp:
         body = resp.read().decode("utf-8", "replace")
     try:
         code = json.loads(body).get("code")
     except Exception:
         code = None
     if code != 0:
-        raise RuntimeError(f"Server酱返回异常: {body}")
-    print("推送成功:", body)
+        # 不回显 key；仅给出 Server酱 的原始返回，便于在 Actions 日志定位。
+        raise RuntimeError(f"Server酱返回异常: {clip(body, 500)}")
+    print("推送成功:", clip(body, 300))
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--dry-run", action="store_true", help="只打印，不发送")
-    ap.add_argument("--day", type=int, default=None, help="强制按 LLM 第几天算")
-    ap.add_argument("--date", default=None, help="强制指定日期 YYYY-MM-DD")
+    ap = argparse.ArgumentParser(description="推送当天的期末复习 + AI学习计划")
+    ap.add_argument("--dry-run", action="store_true", help="只打印标题和正文，不发送")
+    ap.add_argument("--date", default=None, help="指定日期 YYYY-MM-DD（默认北京时间今天）")
     args = ap.parse_args()
 
-    if args.day:
-        today = START_DATE + timedelta(days=args.day - 1)
-    else:
-        today = date.fromisoformat(args.date) if args.date else beijing_today()
-
-    llm = load_list(TASKS_FILE)
-    if not llm:
-        print("读不到 tasks.json，检查文件是否和脚本放一起。", file=sys.stderr)
+    try:
+        plan = load_plan()
+    except Exception as exc:
+        print(f"读取 {PLAN_FILE.name} 失败：{exc}", file=sys.stderr)
         return 2
-    sup = load_list(SUPPLEMENT_FILE)
-    cet = load_bydate(CET6_FILE)
-    mathp = load_bydate(MATH_FILE)
-    for name, d in (("supplement_28.json", sup), ("cet6.json", cet), ("math.json", mathp)):
-        if not d:
-            print(f"提示：没有读到 {name}，这一块今天不推。", file=sys.stderr)
 
-    title, desp = build(today, llm, sup, cet, mathp)
+    today = date.fromisoformat(args.date) if args.date else beijing_today()
+    iso = today.isoformat()
+    day = next((d for d in plan["days"] if d["date"] == iso), None)
+    if day is None:
+        start, end = plan["start"], plan["end"]
+        title = f"{today.month}/{today.day} · 学习计划已结束"
+        desp = f"合并学习计划周期为 **{start} 至 {end}**，今天（{iso}）没有排期。"
+        if iso < start:
+            title = f"{today.month}/{today.day} · 学习计划尚未开始"
+            desp = f"合并学习计划将于 **{start}** 开始，今天（{iso}）暂无任务。"
+        if args.dry_run:
+            print("=" * 52); print("标题:", title); print("-" * 52); print(desp); print("=" * 52)
+            return 0
+        key = read_key()
+        if not key:
+            print("没读到 SendKey：请设置环境变量 SERVERCHAN_SENDKEY 或本地 key.txt。", file=sys.stderr)
+            return 2
+        send(key, title, desp)
+        return 0
 
+    title, desp = build_message(plan, day)
     if args.dry_run:
-        print("=" * 50)
+        print("=" * 52)
         print("标题:", title)
-        print("-" * 50)
+        print("-" * 52)
         print(desp)
-        print("=" * 50)
+        print("=" * 52)
         return 0
 
     key = read_key()
     if not key:
-        print(
-            "没读到 SendKey。两种填法任选其一：\n"
-            "  1) 把 SCT... 那串粘进本目录的 key.txt（推荐）\n"
-            "  2) PowerShell 里临时设置：$env:SERVERCHAN_SENDKEY='SCTxxxxx'\n"
-            "GitHub 上跑的话，要在仓库 Settings → Secrets → Actions 里加同名 secret。",
-            file=sys.stderr,
-        )
+        print("没读到 SendKey：GitHub Actions 需配置 secret SERVERCHAN_SENDKEY；本地可放 key.txt。", file=sys.stderr)
         return 2
-
-    send(key, title, desp)
+    try:
+        send(key, title, desp)
+    except Exception as exc:
+        print(f"推送失败：{type(exc).__name__}: {clip(str(exc), 500)}", file=sys.stderr)
+        return 1
     return 0
 
 
