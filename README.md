@@ -12,10 +12,25 @@
 | 文件 | 作用 |
 |---|---|
 | `tasks.json` | 唯一数据源：183天的日期、阶段/周主题、全部复习任务和AI任务 |
-| `daily_push.py` | 读取 `tasks.json`，取北京时间当天，拼成 Server酱 Markdown 并推送 |
-| `.github/workflows/daily.yml` | GitHub 定时器，保持原有 cron 与 `workflow_dispatch` |
+| `daily_push.py` | 读取 `tasks.json`，取北京时间当天，拼成 Server酱 Markdown 并推送；含准点窗口、补发和当日去重 |
+| `.github/workflows/daily.yml` | 28 个定时触发点 + 手动测试入口 + 防重复缓存状态 |
 
-旧的 `math.json`、`cet6.json`、`supplement_28.json` 已到期且不再被脚本读取，已从仓库移除；需要历史数据可在 Git 历史中找回。
+## 推送时间为什么要改，以及怎么改的
+
+GitHub Actions 的 `schedule` **不保证准点**：高负载时会延迟几十分钟到几小时，甚至丢触发。2026-10-28 到 12-20 的 53 次实际运行显示，原来只有一个 `cron: 47 19 * * *`（名义北京 03:47），实际到达分布在 **04:19–23:47**，多次漂到上午九点、下午甚至深夜。
+
+单靠调一个 cron 解决不了。现在改为“**多点触发 + 北京时间闸门 + 当日只发一次**”：
+
+1. workflow 在 UTC `08:00–21:30` **每 30 分钟**布一个触发点（28个/天），覆盖常见的约 0–15 小时调度延迟；
+2. `daily_push.py` 用 `PUSH_WINDOW=05:30-07:30` 判断北京时间：
+   - 到得太早：不发送，等后面的触发点；
+   - 落在 **05:30–07:30**：正常发送；
+   - 当天所有触发都漂到 07:30 之后且还没发过：当天第一次到达的运行**补发一次**，正文末尾注明“GitHub 调度延迟，本条为补发”；
+   - 当天已成功发送：后续任何触发直接跳过；
+3. `concurrency` 让同组运行串行，成功发送后把当天日期写入 `.push_state/last_success.txt`，用 Actions cache 跨运行保存，避免28个触发点重复轰炸微信；
+4. **手动 `workflow_dispatch`** 不受窗口和去重限制，随时 Run workflow 可立刻测试。
+
+> 诚实说明：这是 GitHub 免费调度下能做的自包含最优方案，可显著提高落在 05:30–07:30 的概率并保证一天最多一条；但如果 GitHub 某天把所有触发都丢掉或全拖到窗口后，就无法在物理上保证准点，只能补发。若以后要求分钟级硬保证，需要把触发搬到外部定时器调用 `workflow_dispatch`。
 
 ## 推送规则
 
@@ -25,7 +40,7 @@
 - `2027-01-14` 至 `17` 已按 P0 第7周目标校正：RAG41–45、准备20–30份语料、试解析5份、P0收尾；
 - 计划期外运行会推送“尚未开始/已结束”，不会发空消息。
 
-## 测试
+## 本地测试
 
 ```powershell
 cd D:\面试\每日推送
@@ -34,8 +49,7 @@ python daily_push.py --dry-run --date 2026-12-21
 python daily_push.py --dry-run --date 2027-01-14
 ```
 
-GitHub 上：`Actions → daily-push → Run workflow` 手动测试一次；定时任务仍由原来的 secret
-`SERVERCHAN_SENDKEY` 提供 key，不需要改 secret。
+`--dry-run` 和 `--date` 只用于测试，不受窗口/去重限制；不带参数的正式运行在 GitHub 上才应用窗口和状态。
 
 ## 以后怎样更新
 
@@ -43,4 +57,4 @@ GitHub 上：`Actions → daily-push → Run workflow` 手动测试一次；定�
 2. 从该 HTML 重新导出 `tasks.json`（保持 `date / weekday / title / tasks[{time,subject,kind,title,detail}]` 结构）；
 3. 提交并推送 `tasks.json` 到本仓库 `main` 分支即可，`daily_push.py` 与 workflow 不需要动。
 
-> GitHub Actions 的 `schedule` 可能延迟；本仓库沿用原来的 `cron: "47 19 * * *"` 与手动运行入口，未改动任何 secret。
+> 原 `math.json`、`cet6.json`、`supplement_28.json` 已到期且不再被脚本读取，已从仓库移除；需要历史数据可在 Git 历史中找回。GitHub 超过 60 天无仓库活动可能停用 schedule，正常每天推送不会触发该限制。

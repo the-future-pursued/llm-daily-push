@@ -2,21 +2,81 @@ name: daily-push
 
 on:
   schedule:
-  - cron: "47 19 * * *"
-  workflow_dispatch:
+    # GitHub 的 schedule 使用 UTC，且高负载时会延迟、甚至丢触发。
+    # 目标：北京时间每天 05:30–07:30 收到（UTC 前一晚 21:30–23:30）。
+    # 不再只设一个时刻，而是在 UTC 08:00–21:30 每 30 分钟布置一个触发点：
+    # 无论调度器延迟约 0–15 小时，都有多个触发点可能落进目标窗口。
+    # 真正是否发送由 daily_push.py 的北京时间窗口 + 当天已发送状态决定；
+    # 窗口前的触发直接跳过，窗口内最多成功发送一次，全部漂到窗口后则只补发一次。
+    - cron: "0 8 * * *"
+    - cron: "30 8 * * *"
+    - cron: "0 9 * * *"
+    - cron: "30 9 * * *"
+    - cron: "0 10 * * *"
+    - cron: "30 10 * * *"
+    - cron: "0 11 * * *"
+    - cron: "30 11 * * *"
+    - cron: "0 12 * * *"
+    - cron: "30 12 * * *"
+    - cron: "0 13 * * *"
+    - cron: "30 13 * * *"
+    - cron: "0 14 * * *"
+    - cron: "30 14 * * *"
+    - cron: "0 15 * * *"
+    - cron: "30 15 * * *"
+    - cron: "0 16 * * *"
+    - cron: "30 16 * * *"
+    - cron: "0 17 * * *"
+    - cron: "30 17 * * *"
+    - cron: "0 18 * * *"
+    - cron: "30 18 * * *"
+    - cron: "0 19 * * *"
+    - cron: "30 19 * * *"
+    - cron: "0 20 * * *"
+    - cron: "30 20 * * *"
+    - cron: "0 21 * * *"
+    - cron: "30 21 * * *"
+  workflow_dispatch:        # 手动测试：无视窗口与去重，立刻发送一次
 
 permissions:
   contents: read
+  actions: write            # 保存“今天已成功推送”的缓存状态，防止多次触发重复发微信
+
+# 同一时刻只让一个定时运行进入；后到的排队，避免两个触发同时判断“还没发”而重复推送。
+concurrency:
+  group: daily-push-scheduler
+  cancel-in-progress: false
 
 jobs:
   push:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: 恢复防重复状态（定时任务）
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@v4
+        with:
+          path: .push_state
+          key: daily-push-state-${{ github.run_id }}
+          restore-keys: |
+            daily-push-state-
+
       - name: 推送今天的任务到微信
+        id: push
         env:
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+          PUSH_WINDOW: "${{ github.event_name == 'schedule' && '05:30-07:30' || '' }}"
+          PUSH_STATE_FILE: "${{ github.event_name == 'schedule' && '.push_state/last_success.txt' || '' }}"
         run: python daily_push.py
+
+      - name: 保存“今天已成功推送”状态（每个成功日一份新缓存）
+        if: github.event_name == 'schedule' && steps.push.outputs.sent == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .push_state
+          key: daily-push-state-${{ github.run_id }}

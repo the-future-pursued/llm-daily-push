@@ -10,6 +10,12 @@
     python daily_push.py                  # 推送北京时间“今天”的计划
     python daily_push.py --dry-run        # 只打印标题和正文，不发送
     python daily_push.py --date 2026-12-21 --dry-run
+
+GitHub Actions 定时运行会额外注入：
+    PUSH_WINDOW=05:30-07:30
+    PUSH_STATE_FILE=.push_state/last_success.txt
+窗口前触发只等待、不发送；窗口内发送一次并写入状态；若多个触发全部漂到
+窗口之后，当天第一次到达的运行补发一次。手动 workflow_dispatch 不受窗口限制。
 """
 
 import argparse
@@ -19,7 +25,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -33,6 +39,46 @@ def beijing_today() -> date:
         return datetime.now(ZoneInfo("Asia/Shanghai")).date()
     except Exception:
         return datetime.now(timezone(timedelta(hours=8))).date()
+
+
+def beijing_now() -> datetime:
+    """返回带时区的北京时间，用于判断定时触发是否落在准点窗口内。"""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Asia/Shanghai"))
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=8)))
+
+
+def parse_window(spec: str) -> tuple[time, time]:
+    """解析 'HH:MM-HH:MM' 为可比较的 time；空字符串表示不设窗口。"""
+    spec = (spec or "").strip()
+    if not spec:
+        return None
+    left, right = spec.split("-", 1)
+    return time.fromisoformat(left.strip()), time.fromisoformat(right.strip())
+
+
+def read_state(path: str) -> str:
+    if not path:
+        return ""
+    p = Path(path)
+    try:
+        return p.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def record_success(state_path: str, iso_day: str) -> None:
+    """成功发送后才写去重标记，并告知 Actions 本步可保存缓存。"""
+    if state_path:
+        p = Path(state_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(iso_day + "\n", encoding="utf-8")
+    output = os.environ.get("GITHUB_OUTPUT", "")
+    if output:
+        with open(output, "a", encoding="utf-8") as f:
+            f.write("sent=true\n")
 
 
 def read_key() -> str:
@@ -161,6 +207,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="推送当天的期末复习 + AI学习计划")
     ap.add_argument("--dry-run", action="store_true", help="只打印标题和正文，不发送")
     ap.add_argument("--date", default=None, help="指定日期 YYYY-MM-DD（默认北京时间今天）")
+    ap.add_argument("--window", default=None, help="仅定时触发：正常发送窗口 HH:MM-HH:MM（默认读环境变量 PUSH_WINDOW）")
+    ap.add_argument("--state-file", default=None, help="仅定时触发：记录最后成功推送日期的文件（默认读 PUSH_STATE_FILE）")
     args = ap.parse_args()
 
     try:
@@ -169,8 +217,30 @@ def main() -> int:
         print(f"读取 {PLAN_FILE.name} 失败：{exc}", file=sys.stderr)
         return 2
 
-    today = date.fromisoformat(args.date) if args.date else beijing_today()
+    now_bj = beijing_now()
+    today = date.fromisoformat(args.date) if args.date else now_bj.date()
     iso = today.isoformat()
+    # 仅“没有显式指定日期、非 dry-run”的正式运行启用窗口与跨运行去重。
+    # 手动 workflow_dispatch、本地 --dry-run、--date 测试都不受窗口/状态限制。
+    scheduled_mode = args.date is None and not args.dry_run
+    window_spec = args.window if args.window is not None else os.environ.get("PUSH_WINDOW", "")
+    state_file = args.state_file if args.state_file is not None else os.environ.get("PUSH_STATE_FILE", "")
+    late_note = ""
+    if scheduled_mode:
+        if state_file and read_state(state_file) == iso:
+            print(f"{iso} 已成功推送过，本轮跳过（防重复）。")
+            return 0
+        win = parse_window(window_spec)
+        if win:
+            current = now_bj.time().replace(tzinfo=None)
+            start, end = win
+            if current < start:
+                print(f"北京时间 {now_bj.strftime('%H:%M:%S')} 早于推送窗口 {window_spec}，等待后续定时触发。")
+                return 0
+            if current > end:
+                late_note = f"原定北京时间 {window_spec} 推送；GitHub 调度延迟，本条为本次窗口外的首次补发。"
+                print(f"已过窗口 {window_spec} 且今日尚未成功推送，执行补发。")
+
     day = next((d for d in plan["days"] if d["date"] == iso), None)
     if day is None:
         start, end = plan["start"], plan["end"]
@@ -182,14 +252,23 @@ def main() -> int:
         if args.dry_run:
             print("=" * 52); print("标题:", title); print("-" * 52); print(desp); print("=" * 52)
             return 0
+        if late_note:
+            desp += "\n\n> " + late_note
         key = read_key()
         if not key:
             print("没读到 SendKey：请设置环境变量 SERVERCHAN_SENDKEY 或本地 key.txt。", file=sys.stderr)
             return 2
-        send(key, title, desp)
+        try:
+            send(key, title, desp)
+        except Exception as exc:
+            print(f"推送失败：{type(exc).__name__}: {clip(str(exc), 500)}", file=sys.stderr)
+            return 1
+        record_success(state_file, iso)
         return 0
 
     title, desp = build_message(plan, day)
+    if late_note:
+        desp += "\n\n> " + late_note
     if args.dry_run:
         print("=" * 52)
         print("标题:", title)
@@ -207,6 +286,7 @@ def main() -> int:
     except Exception as exc:
         print(f"推送失败：{type(exc).__name__}: {clip(str(exc), 500)}", file=sys.stderr)
         return 1
+    record_success(state_file, iso)
     return 0
 
 
